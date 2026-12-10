@@ -1,102 +1,139 @@
-from sys import version
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
-from typing import Optional
-from notion_service import saveToNotion
+import secrets
+from contextlib import asynccontextmanager
+from typing import Annotated
 
-version = "1.0.0"
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-app = FastAPI(
-    title="Notion Integration API",
-    description="API for saving topics to Notion database",
-    version=version
-)
+from notion_config import NotionSettings, api_token
+from notion_service import NotionError, Topic, make_client, save_topic
 
-class Topic(BaseModel):
-    name: str = Field(..., min_length=1, max_length=2000, description="The title of the topic")
-    content: str = Field(..., min_length=1, description="The content of the topic")
-    
-    class Config:
-        schema_extra = {
-            "example": {
-                "name": "Python Basics",
-                "content": "Python is a high-level programming language known for its simplicity and readability."
-            }
-        }
+VERSION = "1.1.0"
+MAX_BODY_BYTES = 320 * 1024
+bearer = HTTPBearer(auto_error=False)
+
+
+class PostBodyLimit:
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+
+        size = 0
+
+        async def receive_limited():
+            nonlocal size
+            message = await receive()
+            if message["type"] == "http.request":
+                size += len(message.get("body", b""))
+                if size > MAX_BODY_BYTES:
+                    raise HTTPException(413, detail="Request body is too large.")
+            return message
+
+        await self.app(scope, receive_limited, send)
+
 
 class SuccessResponse(BaseModel):
     success: bool = True
     message: str
-    page_id: Optional[str] = None
-    url: Optional[str] = None
+    page_id: str
+    url: str
 
-class ErrorResponse(BaseModel):
-    success: bool = False
-    message: str
-    error_type: Optional[str] = None
 
-@app.get("/", tags=["General"])
-def home():
-    """Root endpoint - returns a welcome message"""
-    return {"message": "Welcome to Notion Integration API", "status": "active"}
-
-@app.get("/health", tags=["General"])
-def health_check():
-    """Health check endpoint for monitoring"""
-    return {"status": "healthy", "service": "notion-integration-api"}
-
-@app.get("/info", tags=["General"])
-def api_info():
-    """Get API information and available endpoints"""
-    return {
-        "name": "Notion Integration API",
-        "version": version,
-        "description": "API for saving topics to Notion database",
-        "endpoints": {
-            "GET /": "Welcome message",
-            "GET /health": "Health check",
-            "GET /info": "API information",
-            "POST /save_topic": "Save a topic to Notion",
-            "GET /docs": "Interactive API documentation"
-        },
-        "documentation": "/docs"
-    }
-
-@app.post("/save_topic", response_model=SuccessResponse, tags=["Topics"])
-def save_topic(topic: Topic):
-    """
-    Save a new topic to Notion database
-    
-    - **name**: The title of the topic (required)
-    - **content**: The content/description of the topic (required)
-    
-    Returns the created page details including URL if successful.
-    """
-    result = saveToNotion(topic.name, topic.content)
-    
-    if result["success"]:
-        return SuccessResponse(
-            message=result["message"],
-            page_id=result.get("page_id"),
-            url=result.get("url")
-        )
-    else:
-        # Determine appropriate HTTP status code
-        status_code = result.get("status_code", 500)
-        if status_code == 401:
-            status_code = 401  # Unauthorized
-        elif status_code == 400:
-            status_code = 400  # Bad Request
-        elif status_code == 404:
-            status_code = 404  # Not Found
-        else:
-            status_code = 500  # Internal Server Error
-            
+def authorize(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> None:
+    if credentials is None or not secrets.compare_digest(
+        credentials.credentials.encode("utf-8"), request.app.state.api_token
+    ):
         raise HTTPException(
-            status_code=status_code,
-            detail={
-                "success": False,
-                "message": result["message"],
-                "error_type": result.get("error_type")
-            }
+            401,
+            detail="Valid API credentials required.",
+            headers={"WWW-Authenticate": "Bearer"},
         )
+
+
+def create_app(*, notion_transport: httpx.BaseTransport | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        settings = NotionSettings.from_env()
+        application.state.settings = settings
+        application.state.api_token = api_token(settings)
+        with make_client(settings, transport=notion_transport) as client:
+            application.state.notion = client
+            yield
+
+    application = FastAPI(
+        title="Notion Integration API",
+        description="Save topics to a Notion data source.",
+        version=VERSION,
+        lifespan=lifespan,
+    )
+    application.add_middleware(PostBodyLimit)
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_error(_request: Request, exc: RequestValidationError):
+        # The default handler echoes the submitted input and can expose topic content.
+        errors = [{"loc": err["loc"], "msg": err["msg"], "type": err["type"]} for err in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": errors})
+
+    @application.get("/", tags=["General"])
+    def home():
+        return {"message": "Welcome to Notion Integration API", "status": "active"}
+
+    @application.get("/health", tags=["General"])
+    def health_check():
+        return {"status": "healthy", "service": "notion-integration-api"}
+
+    @application.get("/info", tags=["General"])
+    def api_info():
+        return {
+            "name": "Notion Integration API",
+            "version": VERSION,
+            "description": "API for saving topics to Notion",
+            "endpoints": {
+                "GET /": "Welcome message",
+                "GET /health": "Health check",
+                "GET /info": "API information",
+                "POST /save_topic": "Save a topic to Notion",
+                "GET /docs": "Interactive API documentation",
+            },
+            "documentation": "/docs",
+        }
+
+    @application.post(
+        "/save_topic",
+        response_model=SuccessResponse,
+        tags=["Topics"],
+        dependencies=[Depends(authorize)],
+        responses={
+            401: {"description": "A valid API key is required"},
+            413: {"description": "Request body is too large"},
+            429: {"description": "Notion rate limited the request"},
+            502: {"description": "Notion could not create the page"},
+            503: {"description": "Notion is temporarily overloaded"},
+            504: {"description": "Notion did not reply in time"},
+        },
+    )
+    def save_topic_endpoint(topic: Topic, request: Request):
+        """Create a page with the given title and plain text."""
+        state = request.app.state
+        try:
+            return save_topic(topic, state.settings, state.notion)
+        except NotionError as exc:
+            headers = {"Retry-After": exc.retry_after} if exc.retry_after is not None else None
+            raise HTTPException(exc.status, detail=exc.detail(), headers=headers) from None
+
+    return application
+
+
+app = create_app()

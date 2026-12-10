@@ -1,0 +1,5 @@
+*
+!requirements.txt
+!notion_api.py
+!notion_config.py
+!notion_service.py
