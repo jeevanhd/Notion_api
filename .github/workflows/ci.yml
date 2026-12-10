@@ -47,7 +47,8 @@ jobs:
             -e NOTION_TOKEN=ci-placeholder-token \
             -e NOTION_DATA_SOURCE_ID=4a807695-4984-4cf5-8bfc-72c285fd132c \
             -e API_KEY="$(openssl rand -hex 32)" notion-api:ci
-          curl --retry 10 --retry-connrefused --fail-with-body http://127.0.0.1:8000/health
+          curl --silent --show-error --retry 8 --retry-all-errors --retry-max-time 20 \
+            --max-time 3 --fail-with-body http://127.0.0.1:8000/health
           status="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
             -H 'Content-Type: application/json' -d '{"name":"Topic","content":"Notes"}' \
             http://127.0.0.1:8000/save_topic)"
